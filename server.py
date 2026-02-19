@@ -1,30 +1,61 @@
-import http.server, socketserver, socket, select
+import socket
+import threading
+import select
 import os
 
-class Proxy(http.server.SimpleHTTPRequestHandler):
-    def do_CONNECT(self):
-        address = self.path.split(":", 1)
-        address[1] = int(address[1])
-        try:
-            s = socket.create_connection(address, timeout=10)
-        except:
-            self.send_error(502); return
-        self.send_response(200, 'Connection Established')
-        self.end_headers()
-        conns = [self.connection, s]
-        while True:
-            r_ready, _, _ = select.select(conns, [], [], 10)
-            if not r_ready: break
-            for r in r_ready:
-                other = conns[1] if r is conns[0] else conns[0]
-                data = r.recv(8192)
-                if not data: return
-                other.sendall(data)
+def handle_client(connection):
+    try:
+        # Recebe a saudação inicial do protocolo SOCKS5
+        data = connection.recv(262)
+        if not data: return
+        # Responde que não exige autenticação
+        connection.sendall(b"\x05\x00")
+        
+        data = connection.recv(4)
+        if not data: return
+        
+        mode = data[1]
+        addr_type = data[3]
+        
+        if addr_type == 1: # IPv4
+            addr = socket.inet_ntoa(connection.recv(4))
+        elif addr_type == 3: # Domain name
+            addr_len = connection.recv(1)[0]
+            addr = connection.recv(addr_len).decode()
+        
+        port = int.from_bytes(connection.recv(2), 'big')
+        
+        # Conecta ao destino
+        remote = socket.create_connection((addr, port), timeout=10)
+        connection.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+        
+        # Faz o túnel de dados
+        def forward(src, dst):
+            try:
+                while True:
+                    r, w, e = select.select([src], [], [], 20)
+                    if not r: break
+                    data = src.recv(8192)
+                    if not data: break
+                    dst.sendall(data)
+            except: pass
 
-# O Render exige que usemos a porta da variável de ambiente PORT
-PORT = int(os.environ.get("PORT", 10000))
-print(f"Proxy ON na porta {PORT}")
+        t1 = threading.Thread(target=forward, args=(connection, remote))
+        t2 = threading.Thread(target=forward, args=(remote, connection))
+        t1.start()
+        t2.start()
+    except:
+        pass
 
-# Permitir conexões de qualquer IP (0.0.0.0)
-with socketserver.ThreadingTCPServer(("0.0.0.0", PORT), Proxy) as httpd:
-    httpd.serve_forever()
+def main():
+    PORT = int(os.environ.get("PORT", 10000))
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.bind(("0.0.0.0", PORT))
+    server.listen(100)
+    print(f"SOCKS5 Proxy ON - Porta {PORT}")
+    while True:
+        conn, addr = server.accept()
+        threading.Thread(target=handle_client, args=(conn,), daemon=True).start()
+
+if __name__ == "__main__":
+    main()
